@@ -17,8 +17,25 @@ const sessions = new Map();
 const collections = ['events','faculty','members','faqs'];
 const deletingEvents = new Set();
 const pendingRegistrations = new Set();
-function defaultAdminActive(db){return !(db.users||[]).length||(db.users||[]).some(user=>verifyPassword('chaitu1245',user.passwordHash));}
+// Hash of the old shipped default admin password. Kept only as a hash so the password itself never appears in code.
+const LEGACY_DEFAULT_HASH='053eb64a659f4bab6e96abcf3726ad56:d982a84cbb8eccd83ee42b84bc81715e61d48674911173c5071792d207e87dc76ee198862398bd4e620fd0083ad8563e2e7c48e7cad31b76f00ecdbe122c332a';
+function isLegacyPassword(user){return user.passwordHash===LEGACY_DEFAULT_HASH;}
+function defaultAdminActive(db){return !(db.users||[]).length||(db.users||[]).some(isLegacyPassword);}
+const UUID_RE=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const inflightRegistrations=new Map();
+const completedRegistrations=new Map();
+const COMPLETED_TTL_MS=24*60*60*1000;
+function requestFingerprint(body){const answers=body.answers&&typeof body.answers==='object'?body.answers:{};const sorted=Object.keys(answers).sort().map(k=>[k,String(answers[k]??'').trim()]);return crypto.createHash('sha256').update(JSON.stringify([String(body.eventId||''),sorted])).digest('hex');}
+function rememberCompleted(key,fingerprint,result){const now=Date.now();for(const [k,v] of completedRegistrations)if(now-v.at>COMPLETED_TTL_MS||completedRegistrations.size>5000)completedRegistrations.delete(k);else break;completedRegistrations.set(key,{fingerprint,result,at:now});}
+function publicSettingsOf(settings){const out={...settings};delete out.sheetWebhookUrl;delete out.sheetWebhookToken;return out;}
+function adminSettingsOf(settings){const out={...settings,sheetWebhookTokenSet:Boolean(settings.sheetWebhookToken)};delete out.sheetWebhookToken;return out;}
+function isHttps(req){return String(req.headers['x-forwarded-proto']||'').split(',')[0].trim()==='https'||Boolean(req.socket.encrypted);}
+// The Apps Script receiver locks the sheet and skips repeated registration IDs, so retrying is safe.
 async function syncSheet(settings,payload){
+ const attempts=payload.action==='register'?3:1;
+ for(let i=1;;i++){try{return await syncSheetOnce(settings,payload);}catch(err){if(i>=attempts)throw err;await new Promise(r=>setTimeout(r,i*1000));}}
+}
+async function syncSheetOnce(settings,payload){
  if(!settings.sheetWebhookUrl||!settings.sheetWebhookToken)throw Error('Google Sheets is not configured.');
  const target=new URL(settings.sheetWebhookUrl);
  if(target.protocol!=='https:'||target.hostname!=='script.google.com'||!target.pathname.startsWith('/macros/s/'))throw Error('Invalid Google Apps Script web app URL.');
@@ -37,7 +54,7 @@ function readDB(){return JSON.parse(fs.readFileSync(DB_FILE,'utf8'));}
 function writeDB(db){const tmp=DB_FILE+'.tmp';fs.writeFileSync(tmp,JSON.stringify(db,null,2));fs.renameSync(tmp,DB_FILE);}
 function hashPassword(password,salt=crypto.randomBytes(16).toString('hex')){const hash=crypto.scryptSync(String(password),salt,64).toString('hex');return `${salt}:${hash}`;}
 function verifyPassword(password,stored){try{const [salt,expected]=stored.split(':');const actual=crypto.scryptSync(String(password),salt,64);const target=Buffer.from(expected,'hex');return actual.length===target.length&&crypto.timingSafeEqual(actual,target);}catch{return false;}}
-function seed(){const db=readDB(),password=process.env.ADMIN_PASSWORD||'';if(password.length<12||password==='chaitu1245')return;if(!db.users.length){db.users.push({id:crypto.randomUUID(),email:(process.env.ADMIN_EMAIL||'admin@gmail.com').toLowerCase(),passwordHash:hashPassword(password)});writeDB(db);return;}let changed=false;for(const user of db.users){if(verifyPassword('chaitu1245',user.passwordHash)){user.passwordHash=hashPassword(password);changed=true;}}if(changed)writeDB(db);}
+function seed(){const db=readDB(),password=process.env.ADMIN_PASSWORD||'';if(password.length<12||verifyPassword(password,LEGACY_DEFAULT_HASH))return;if(!db.users.length){const email=String(process.env.ADMIN_EMAIL||'').trim().toLowerCase();if(!email)return console.error('ADMIN_EMAIL is not set; no admin account was created.');db.users.push({id:crypto.randomUUID(),email,passwordHash:hashPassword(password)});writeDB(db);return;}let changed=false;for(const user of db.users){if(isLegacyPassword(user)){user.passwordHash=hashPassword(password);changed=true;}}if(changed)writeDB(db);}
 seed();
 function send(res,status,data,headers={}){const body=typeof data==='string'?data:JSON.stringify(data);res.writeHead(status,{'Content-Type':typeof data==='string'?'text/plain; charset=utf-8':'application/json; charset=utf-8','X-Content-Type-Options':'nosniff','Referrer-Policy':'same-origin',...headers});res.end(body);}
 function parseCookies(req){return Object.fromEntries((req.headers.cookie||'').split(';').map(x=>x.trim()).filter(Boolean).map(x=>{const i=x.indexOf('=');return [x.slice(0,i),decodeURIComponent(x.slice(i+1))]}));}
@@ -57,7 +74,7 @@ function tooMany(res,limit){return send(res,429,{error:`Too many attempts. Pleas
 function publicBaseUrl(req){if(process.env.PUBLIC_BASE_URL)return process.env.PUBLIC_BASE_URL.replace(/\/+$/,'');const proto=String(req.headers['x-forwarded-proto']||'').split(',')[0].trim()||'http';return `${proto}://${req.headers['x-forwarded-host']||req.headers.host}`;}
 function redirect(res,location){res.writeHead(303,{Location:location,'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});res.end();}
 // Validates a registration form against the event. Returns {error,status} or {db,event,record}.
-function buildRegistration(body){
+function buildRegistration(body,id){
  const eventId=String(body.eventId||'');const answers=body.answers&&typeof body.answers==='object'?body.answers:{};
  if(['name','email','phone','college','year'].some(key=>typeof answers[key]!=='string'))return {status:400,error:'Invalid form information.'};
  const name=answers.name.trim(),email=answers.email.trim(),phone=answers.phone.trim(),college=answers.college.trim();
@@ -75,7 +92,7 @@ function buildRegistration(body){
  if(findDuplicate(db,eventId,email,phone))return {status:409,error:'You have already registered for this event with this email or phone number.'};
  const paid=event.paymentType==='Paid',amount=paid?Number(event.price):0;
  if(paid&&(!Number.isInteger(amount)||amount<1||amount>100000))return {status:400,error:'The organiser has not set a valid fee for this event yet.'};
- const record={id:crypto.randomUUID(),eventId,eventTitle:event.title,paymentType:paid?'Paid':'Free',amount,paymentStatus:paid?'Pending':'Not required',answers:Object.fromEntries(['name','email','phone','college','year',...extraLines.map((_,i)=>'custom_'+i)].filter(k=>Object.hasOwn(answers,k)).map(k=>[k,String(answers[k]??'').trim().slice(0,500)])),name,email,phone,college,createdAt:new Date().toISOString(),status:'New'};
+ const record={id,eventId,eventTitle:event.title,paymentType:paid?'Paid':'Free',amount,paymentStatus:paid?'Pending':'Not required',answers:Object.fromEntries(['name','email','phone','college','year',...extraLines.map((_,i)=>'custom_'+i)].filter(k=>Object.hasOwn(answers,k)).map(k=>[k,String(answers[k]??'').trim().slice(0,500)])),name,email,phone,college,createdAt:new Date().toISOString(),status:'New'};
  return {db,event,record};
 }
 // Saves a registration to the website database and Google Sheets. Idempotent by registration ID.
@@ -90,28 +107,51 @@ async function commitRegistration(record){
  const latest=readDB(),saved=latest.registrations.find(r=>r.id===record.id);if(saved){saved.sheetSynced=sheetSynced;writeDB(latest);}
  return {saved:true,sheetSynced};
 }
+function limited(limit){return {status:429,body:{error:`Too many attempts. Please try again in ${Math.ceil(limit.retryAfter/60)} minute(s).`},headers:{'Retry-After':String(limit.retryAfter)}};}
+const DEFAULT_REGISTRATION_MESSAGE='Your event registration has been received.';
+// One submission = one idempotency key (also used as the registration ID). Runs at most once per key.
+async function processRegistration(req,body,key){
+ const current=readDB(),prior=current.registrations.find(r=>r.id===key);
+ if(prior)return {status:200,body:{message:current.settings.registrationMessage||DEFAULT_REGISTRATION_MESSAGE,sheetSynced:prior.sheetSynced!==false}};
+ const ipLimit=await rateLimit.hit('register-ip',clientIp(req),10,600);if(!ipLimit.allowed)return limited(ipLimit);
+ const emailKey=String(body.answers?.email||'').trim().toLowerCase();
+ if(emailKey){const emailLimit=await rateLimit.hit('register-email',`${body.eventId}:${emailKey}`,5,600);if(!emailLimit.allowed)return limited(emailLimit);}
+ const built=buildRegistration(body,key);if(built.error)return {status:built.status,body:{error:built.error}};
+ const {db,record}=built;
+ if(record.paymentType==='Paid'){
+  if(!payments.configured())return {status:503,body:{error:'Online payment is not set up yet. Please contact the event team.'}};
+  try{
+   const checkout=await payments.startCheckout({record,callbackUrl:`${publicBaseUrl(req)}/payment/callback`});
+   if(checkout.error)return {status:checkout.status,body:{error:checkout.error}};
+   if(checkout.alreadyPaid)return {status:200,body:{message:'This payment is already complete. Your registration is confirmed.'}};
+   return {status:200,body:{paymentUrl:checkout.paymentUrl,message:'Redirecting to secure Razorpay payment…'}};
+  }catch(err){console.error('[payments] Checkout failed:',err.message);return {status:502,body:{error:'Could not start the payment. Please try again.'}};}
+ }
+ const outcome=await commitRegistration(record);if(!outcome.saved)return {status:409,body:{error:outcome.reason}};
+ return {status:200,body:{message:db.settings.registrationMessage||DEFAULT_REGISTRATION_MESSAGE,sheetSynced:outcome.sheetSynced}};
+}
 
 const server=http.createServer(async(req,res)=>{
  try{
   const url=new URL(req.url,'http://localhost');const p=decodeURIComponent(url.pathname);
-  if(req.method==='GET'&&p==='/api/site'){const db=readDB();const publicSettings={...db.settings};delete publicSettings.sheetWebhookUrl;delete publicSettings.sheetWebhookToken;const out={settings:publicSettings};collections.forEach(k=>out[k]=db[k]||[]);return send(res,200,out,{'Cache-Control':'no-store'});}
+  if(req.method==='GET'&&p==='/api/site'){const db=readDB();const out={settings:publicSettingsOf(db.settings)};collections.forEach(k=>out[k]=db[k]||[]);return send(res,200,out,{'Cache-Control':'no-store'});}
   if(req.method==='POST'&&p==='/api/register'){
-   const ipLimit=await rateLimit.hit('register-ip',clientIp(req),10,600);if(!ipLimit.allowed)return tooMany(res,ipLimit);
-   let body=await jsonBody(req);if(!body||typeof body!=='object')body={};
-   const emailKey=String(body.answers?.email||'').trim().toLowerCase();
-   if(emailKey){const emailLimit=await rateLimit.hit('register-email',`${body.eventId}:${emailKey}`,5,600);if(!emailLimit.allowed)return tooMany(res,emailLimit);}
-   const built=buildRegistration(body);if(built.error)return send(res,built.status,{error:built.error});
-   const {db,record}=built;
-   if(record.paymentType==='Paid'){
-    if(!payments.configured())return send(res,503,{error:'Online payment is not set up yet. Please contact the event team.'});
-    try{
-     const checkout=await payments.startCheckout({record,callbackUrl:`${publicBaseUrl(req)}/payment/callback`});
-     if(checkout.error)return send(res,checkout.status,{error:checkout.error});
-     return send(res,200,{paymentUrl:checkout.paymentUrl,message:'Redirecting to secure Razorpay payment…'});
-    }catch(err){console.error('[payments] Checkout failed:',err.message);return send(res,502,{error:'Could not start the payment. Please try again.'});}
-   }
-   const outcome=await commitRegistration(record);if(!outcome.saved)return send(res,409,{error:outcome.reason});
-   return send(res,200,{message:db.settings.registrationMessage||'Your event registration has been received.',sheetSynced:outcome.sheetSynced});
+   const key=String(req.headers['idempotency-key']||'').toLowerCase();
+   if(!UUID_RE.test(key))return send(res,400,{error:'Please refresh the page and submit the form again.'});
+   let body;try{body=await jsonBody(req);}catch{return send(res,400,{error:'Invalid form information.'});}
+   if(!body||typeof body!=='object'||Array.isArray(body))body={};
+   const fingerprint=requestFingerprint(body);
+   const replayHeaders={'Idempotent-Replayed':'true','Cache-Control':'no-store'};
+   const done=completedRegistrations.get(key);
+   if(done){if(done.fingerprint!==fingerprint)return send(res,422,{error:'This submission was already used with different details. Please refresh the page.'});return send(res,done.result.status,done.result.body,replayHeaders);}
+   const running=inflightRegistrations.get(key);
+   if(running){if(running.fingerprint!==fingerprint)return send(res,409,{error:'Your previous submission is still processing. Please wait.'});const result=await running.promise;return send(res,result.status,result.body,{...result.headers,...replayHeaders});}
+   // No await between the checks above and this set, so simultaneous requests with one key share a single run.
+   const promise=processRegistration(req,body,key).catch(err=>{console.error('Registration failed:',err.message);return {status:500,body:{error:'Server error. Please try again.'}};});
+   inflightRegistrations.set(key,{fingerprint,promise});
+   let result;try{result=await promise;}finally{inflightRegistrations.delete(key);}
+   if(result.status===200&&!result.body.paymentUrl)rememberCompleted(key,fingerprint,result);
+   return send(res,result.status,result.body,{'Cache-Control':'no-store',...result.headers});
   }
   if(req.method==='GET'&&p==='/payment/callback'){
    const limit=await rateLimit.hit('payment-callback',clientIp(req),30,600);if(!limit.allowed)return send(res,429,'Too many requests. Please try again later.');
@@ -133,11 +173,11 @@ const server=http.createServer(async(req,res)=>{
    try{const result=await payments.confirmPayment({linkId,source:'webhook'},commitRegistration);return send(res,result.state==='pending'?503:200,{ok:true,state:result.state});}
    catch(err){console.error('[payments] Webhook processing failed:',err.message);return send(res,500,{error:'Processing failed.'});}
   }
-  if(req.method==='POST'&&p==='/api/admin/login'){const ipLimit=await rateLimit.hit('admin-login-ip',clientIp(req),10,900);if(!ipLimit.allowed)return tooMany(res,ipLimit);const body=await jsonBody(req)||{};const email=String(body.email||'').toLowerCase().trim();const emailLimit=await rateLimit.hit('admin-login-email',email||'(blank)',5,900);if(!emailLimit.allowed)return tooMany(res,emailLimit);const db=readDB();if(defaultAdminActive(db))return send(res,503,{error:'Admin setup required: configure a strong ADMIN_PASSWORD before signing in.'});const user=db.users.find(u=>u.email===email);if(!user||!verifyPassword(body.password||'',user.passwordHash))return send(res,401,{error:'Invalid email or password.'});await rateLimit.reset('admin-login-email',email);const sid=crypto.randomBytes(32).toString('hex');sessions.set(sid,{id:user.id,email:user.email,createdAt:Date.now()});return send(res,200,{email:user.email},{'Set-Cookie':`sid=${sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800`});}
+  if(req.method==='POST'&&p==='/api/admin/login'){const ipLimit=await rateLimit.hit('admin-login-ip',clientIp(req),10,900);if(!ipLimit.allowed)return tooMany(res,ipLimit);const body=await jsonBody(req)||{};const email=String(body.email||'').toLowerCase().trim();const emailLimit=await rateLimit.hit('admin-login-email',email||'(blank)',5,900);if(!emailLimit.allowed)return tooMany(res,emailLimit);const db=readDB();if(defaultAdminActive(db))return send(res,503,{error:'Admin setup required: configure a strong ADMIN_PASSWORD before signing in.'});const user=db.users.find(u=>u.email===email);if(!user||!verifyPassword(body.password||'',user.passwordHash))return send(res,401,{error:'Invalid email or password.'});await rateLimit.reset('admin-login-email',email);const sid=crypto.randomBytes(32).toString('hex');sessions.set(sid,{id:user.id,email:user.email,createdAt:Date.now()});return send(res,200,{email:user.email},{'Set-Cookie':`sid=${sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800${isHttps(req)?'; Secure':''}`,'Cache-Control':'no-store'});}
   if(p.startsWith('/api/admin/')){const session=auth(req,res);if(!session)return;if(req.method==='POST'&&p==='/api/admin/logout'){sessions.delete(parseCookies(req).sid);return send(res,200,{ok:true},{'Set-Cookie':'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'});}
    if(req.method==='GET'&&p==='/api/admin/me')return send(res,200,{email:session.email});
-   if(req.method==='GET'&&p==='/api/admin/data'){const db=readDB();const out={settings:db.settings,registrations:db.registrations,users:db.users.map(u=>({email:u.email}))};collections.forEach(k=>out[k]=db[k]||[]);return send(res,200,out);}
-   if(req.method==='PUT'&&p==='/api/admin/settings'){const body=await jsonBody(req),db=readDB();const allowed=['festivalName','tagline','description','organizer','year','location','heroLogo','primaryColor','registrationMessage','collegeTitle','collegeIntro','collegeDetails','collegeAddress','collegeWebsite','sheetWebhookUrl','sheetWebhookToken'];for(const k of allowed)if(body[k]!==undefined)db.settings[k]=body[k];writeDB(db);return send(res,200,{settings:db.settings});}
+   if(req.method==='GET'&&p==='/api/admin/data'){const db=readDB();const out={settings:adminSettingsOf(db.settings),registrations:db.registrations,users:db.users.map(u=>({email:u.email}))};collections.forEach(k=>out[k]=db[k]||[]);return send(res,200,out,{'Cache-Control':'no-store'});}
+   if(req.method==='PUT'&&p==='/api/admin/settings'){const body=await jsonBody(req),db=readDB();const allowed=['festivalName','tagline','description','organizer','year','location','heroLogo','primaryColor','registrationMessage','collegeTitle','collegeIntro','collegeDetails','collegeAddress','collegeWebsite','sheetWebhookUrl'];for(const k of allowed)if(typeof body[k]==='string')db.settings[k]=body[k];if(typeof body.sheetWebhookToken==='string'&&body.sheetWebhookToken.trim())db.settings.sheetWebhookToken=body.sheetWebhookToken.trim();writeDB(db);return send(res,200,{settings:adminSettingsOf(db.settings)});}
    const coll=p.match(/^\/api\/admin\/collection\/([a-z]+)$/);if(req.method==='PUT'&&coll){const name=coll[1];if(!collections.includes(name))return send(res,404,{error:'Unknown collection.'});const body=await jsonBody(req);if(!Array.isArray(body.items))return send(res,400,{error:'Expected an items array.'});if(name==='faculty'){const fields=['id','name','role','event','description','contact','image'];if(body.items.length>100||body.items.some(x=>!x||typeof x!=='object'||Array.isArray(x)||fields.some(k=>x[k]!==undefined&&typeof x[k]!=='string')||!String(x.name||'').trim()||fields.some(k=>String(x[k]||'').length>(k==='description'?2000:500))))return send(res,400,{error:'Please enter a valid faculty name and details.'});}let db=readDB();let items=body.items.map(x=>({...x,id:x.id||crypto.randomUUID()}));if(name==='faculty'){const fields=['id','name','role','event','description','contact','image'];items=items.map(item=>Object.fromEntries(fields.filter(k=>typeof item[k]==='string').map(k=>[k,item[k].trim()])));}if(name==='events'){const removed=db.events.filter(old=>!items.some(item=>item.id===old.id));if(removed.length>1)return send(res,400,{error:'Delete one event at a time.'});if(removed.length){if(defaultAdminActive(db))return send(res,403,{error:'Change the default admin password in Security before deleting events.'});const event=removed[0];if(deletingEvents.has(event.id)||pendingRegistrations.has('event:'+event.id)||db.registrations.some(r=>r.eventId===event.id&&pendingRegistrations.has(r.id)))return send(res,409,{error:'Registration sync is in progress. Please try again.'});deletingEvents.add(event.id);try{if(db.settings.sheetWebhookUrl&&db.settings.sheetWebhookToken)await syncSheet(db.settings,{action:'deleteEvent',eventId:event.id,eventTitle:event.title});else if(db.registrations.some(r=>r.eventId===event.id))return send(res,409,{error:'Connect Google Sheets before deleting an event with registrations.'});db=readDB();db.registrations=db.registrations.filter(r=>r.eventId!==event.id);db.events=items;writeDB(db);}catch(err){return send(res,502,{error:'Google Sheets could not confirm deletion. No local data was deleted.'});}finally{deletingEvents.delete(event.id);}return send(res,200,{items:db.events});}}db[name]=items;writeDB(db);return send(res,200,{items:db[name]});}
    const eventSync=p.match(/^\/api\/admin\/event\/([^/]+)\/sync$/);if(eventSync&&req.method==='POST'){const db=readDB();if(defaultAdminActive(db))return send(res,403,{error:'Change the default admin password first.'});const event=db.events.find(x=>x.id===eventSync[1]);if(!event)return send(res,404,{error:'Event not found.'});if(deletingEvents.has(event.id))return send(res,409,{error:'Event deletion is in progress.'});pendingRegistrations.add('event:'+event.id);try{await syncSheet(db.settings,{action:'upsertEvent',eventId:event.id,eventTitle:event.title});return send(res,200,{ok:true});}catch(err){return send(res,502,{error:'Google Sheets did not confirm the event tab. Check the connection and deployed script.'});}finally{pendingRegistrations.delete('event:'+event.id);}}
    const retry=p.match(/^\/api\/admin\/registration\/([^/]+)\/sync$/);if(retry&&req.method==='POST'){let db=readDB();if(defaultAdminActive(db))return send(res,403,{error:'Change the default admin password first.'});const item=db.registrations.find(r=>r.id===retry[1]);if(!item)return send(res,404,{error:'Registration not found.'});if(deletingEvents.has(item.eventId)||pendingRegistrations.has(item.id))return send(res,409,{error:'Sync is already in progress.'});pendingRegistrations.add(item.id);try{await syncSheet(db.settings,{action:'register',...item});db=readDB();const saved=db.registrations.find(r=>r.id===item.id);if(saved){saved.sheetSynced=true;writeDB(db);}return send(res,200,{ok:true});}catch(err){return send(res,502,{error:'Google Sheets did not confirm sync. Check the connection and deployed script.'});}finally{pendingRegistrations.delete(item.id);}}

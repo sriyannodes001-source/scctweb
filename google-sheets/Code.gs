@@ -9,7 +9,8 @@ function doPost(e) {
   if (!expected || supplied !== expected) return reply({ok:false,error:'Unauthorized'});
   const lock = LockService.getScriptLock();
   try {
-    lock.waitLock(10000);
+    // One writer at a time: simultaneous submissions queue here (up to 30s) instead of overwriting each other.
+    if (!lock.tryLock(30000)) return reply({ok:false,error:'Sheet is busy, please retry'});
     const payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     if (!payload.eventId || !payload.eventTitle) throw new Error('Missing event identity');
     const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
@@ -65,8 +66,12 @@ function doPost(e) {
     }
     const safe = value => {const text=String(value == null ? '' : value);return /^[=+\-@\t\r]/.test(text) ? "'"+text : text;};
     const answers=payload.answers||{};
-    sheet.appendRow([safe(payload.createdAt||new Date().toISOString()),safe(payload.id),safe(payload.eventTitle),safe(payload.name),safe(payload.email),safe(payload.phone),safe(payload.college),safe(answers.year),safe(payload.paymentType||'Free'),Number(payload.amount||0),safe(payload.paymentStatus),safe(payload.status||'New'),safe(JSON.stringify(answers))]);
-    return reply({ok:true});
+    const values=[safe(payload.createdAt||new Date().toISOString()),safe(payload.id),safe(payload.eventTitle),safe(payload.name),safe(payload.email),safe(payload.phone),safe(payload.college),safe(answers.year),safe(payload.paymentType||'Free'),Number(payload.amount||0),safe(payload.paymentStatus),safe(payload.status||'New'),safe(JSON.stringify(answers))];
+    // While holding the lock, claim the next empty row for this submission only, then commit it before releasing.
+    const row = sheet.getLastRow() + 1;
+    sheet.getRange(row, 1, 1, values.length).setValues([values]);
+    SpreadsheetApp.flush();
+    return reply({ok:true,row:row});
   } catch (err) { return reply({ok:false,error:String(err.message||err)}); }
   finally { if (lock.hasLock()) lock.releaseLock(); }
 }

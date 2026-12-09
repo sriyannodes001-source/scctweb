@@ -114,3 +114,21 @@ body>main{flex:1 0 auto}
 .payment-notice{margin:0 0 24px;padding:14px 16px;border:1px solid var(--glass-border);border-radius:12px;background:var(--surface);color:var(--cream);font-size:14px;line-height:1.5}
 .payment-notice[data-tone="success"]{border-color:#c8ffdc66;color:#c8ffdc}
 .payment-notice[data-tone="error"]{border-color:#ed102788;color:#ffd5da}
+
+/* Registration processing overlay */
+.btn[aria-busy="true"],.btn:disabled{opacity:.6;cursor:not-allowed;pointer-events:none}
+.processing-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;padding:24px;background:rgba(8,14,39,.86);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+.processing-overlay[hidden]{display:none}
+.processing-box{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:380px;width:100%;padding:36px 28px;text-align:center;border:1px solid var(--glass-border);border-radius:20px;background:var(--ink);color:var(--cream);animation:processing-in .3s ease-out}
+.processing-logo{position:relative;width:88px;height:88px;display:flex;align-items:center;justify-content:center;margin-bottom:6px}
+.processing-ring{position:absolute;inset:0;border-radius:50%;border:3px solid var(--line);border-top-color:var(--red);animation:processing-spin .9s linear infinite}
+.processing-mark{font-family:'Space Grotesk',sans-serif;font-weight:800;font-size:36px;color:var(--red);animation:processing-pulse 1.4s ease-in-out infinite}
+.processing-brand{font-family:'Space Grotesk',sans-serif;font-weight:700;letter-spacing:.2em;font-size:13px;color:var(--text-soft);margin:0}
+.processing-box h2{font-family:'Space Grotesk',sans-serif;font-size:20px;margin:4px 0 0;text-wrap:balance}
+.processing-event{font-weight:600;color:var(--red);margin:0;text-wrap:balance}
+.processing-status{color:var(--cream);margin:6px 0 0;line-height:1.5}
+.processing-hint{font-size:14px;color:var(--text-soft);margin:0}
+@keyframes processing-spin{to{transform:rotate(360deg)}}
+@keyframes processing-pulse{50%{opacity:.55;transform:scale(.92)}}
+@keyframes processing-in{from{opacity:0;transform:translateY(8px)}}
+@media (prefers-reduced-motion:reduce){.processing-ring{animation-duration:3s}.processing-mark,.processing-box{animation:none}}
