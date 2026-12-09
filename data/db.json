@@ -1,0 +1,60 @@
+{
+  "users": [
+    {
+      "id": "072d06b3-b1c0-41af-b8d2-cd4d55c2f5df",
+      "email": "admin@gmail.com",
+      "passwordHash": "053eb64a659f4bab6e96abcf3726ad56:d982a84cbb8eccd83ee42b84bc81715e61d48674911173c5071792d207e87dc76ee198862398bd4e620fd0083ad8563e2e7c48e7cad31b76f00ecdbe122c332a"
+    }
+  ],
+  "settings": {
+    "festivalName": "GALAXIA i-FEST 2026",
+    "tagline": "WHERE MUSIC MEETS THE COSMOS",
+    "description": "A celebration of talent, creativity and student energy. Discover events, bring your team together and be part of Galaxia i-Fest.",
+    "organizer": "Sanpada College of Commerce & Technology",
+    "year": "2026",
+    "location": "Sanpada College of Commerce & Technology, Navi Mumbai",
+    "heroLogo": "GALAXIA|i-FEST",
+    "primaryColor": "#ed1024",
+    "registrationMessage": "Your event registration has been received. The event team will contact you with further details.",
+    "collegeTitle": "Sanpada College of Commerce & Technology",
+    "collegeIntro": "Established in 2004, Sanpada College of Commerce & Technology nurtures students through quality education and opportunities for academic, professional and personal development.",
+    "collegeDetails": "The college offers programmes across commerce, management and technology, and encourages participation in cultural festivals, sports, seminars, industrial visits and NSS activities. It is affiliated with the University of Mumbai for its degree programmes.",
+    "collegeAddress": "Plot No. 3, 4, 5, Sector 2, Sanpada (W), Behind Sanpada Railway Station, Navi Mumbai – 400705",
+    "collegeWebsite": "https://scct.edu.in/",
+    "sheetWebhookUrl": "https://script.google.com/macros/s/AKfycbz_GBbR3lluZLTDRTnk43EOTnWA8Io9saDi5dSn2Z70aXb0TFCI7fouo-Q5pQbBCZaskg/exec",
+    "sheetWebhookToken": "91f8c54a75aa5e0ff688f9e0835390c2b9399ab4f457d6ca4157454669b04b41"
+  },
+  "events": [
+    {
+      "title": "Testing ",
+      "category": "Day 1",
+      "day": "Day 1",
+      "date": "9 12 2026",
+      "time": "8:30 to 9:00",
+      "venue": "Dd",
+      "contact": "12855525",
+      "description": "D gggffhggtfg",
+      "rules": "Fefddfdfdfxcdfcf",
+      "image": "",
+      "paymentType": "Free",
+      "price": 0,
+      "paymentUrl": "",
+      "formFields": "1 members name*",
+      "id": "item-1796784339849-qz88r"
+    }
+  ],
+  "members": [],
+  "faqs": [],
+  "registrations": [],
+  "faculty": [
+    {
+      "id": "item-1796782108014-2yfse",
+      "name": "Apex",
+      "role": "Jdheneg sndhe bdhdbd hdb",
+      "event": "Hebdvd bk",
+      "description": "Hdbdbdjbd d\nVdndbdd\n\nBcbxbn",
+      "contact": "Bdndd",
+      "image": ""
+    }
+  ]
+}
