@@ -55,7 +55,14 @@ function doPost(e) {
       return reply({ok:true});
     }
     if (!payload.id) throw new Error('Missing registration ID');
-    if (sheet.getLastRow()>1 && sheet.getRange(2,2,sheet.getLastRow()-1,1).getValues().some(row=>String(row[0])===String(payload.id))) return reply({ok:true});
+    if (sheet.getLastRow()>1) {
+      // Columns B..F = Registration ID, Event, Name, Email, Phone. Skip a row that repeats the same ID, email or phone.
+      const normPhone = value => String(value == null ? '' : value).replace(/\D/g,'').slice(-10);
+      const email = String(payload.email||'').trim().toLowerCase(), phone = normPhone(payload.phone);
+      const rows = sheet.getRange(2,2,sheet.getLastRow()-1,5).getValues();
+      const duplicate = rows.some(row => String(row[0])===String(payload.id) || (email && String(row[3]).replace(/^'/,'').trim().toLowerCase()===email) || (phone && normPhone(row[4])===phone));
+      if (duplicate) return reply({ok:true,duplicate:true});
+    }
     const safe = value => {const text=String(value == null ? '' : value);return /^[=+\-@\t\r]/.test(text) ? "'"+text : text;};
     const answers=payload.answers||{};
     sheet.appendRow([safe(payload.createdAt||new Date().toISOString()),safe(payload.id),safe(payload.eventTitle),safe(payload.name),safe(payload.email),safe(payload.phone),safe(payload.college),safe(answers.year),safe(payload.paymentType||'Free'),Number(payload.amount||0),safe(payload.paymentStatus),safe(payload.status||'New'),safe(JSON.stringify(answers))]);

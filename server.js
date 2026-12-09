@@ -4,7 +4,11 @@ const path = require('path');
 const crypto = require('crypto');
 const { URL } = require('url');
 
-if(typeof process.loadEnvFile==='function'&&fs.existsSync(path.join(__dirname,'.env.development.local')))process.loadEnvFile(path.join(__dirname,'.env.development.local'));
+// Secrets live in .env (see .env.example). Existing process env vars always take precedence.
+for(const envFile of ['.env','.env.development.local']){const full=path.join(__dirname,envFile);if(typeof process.loadEnvFile==='function'&&fs.existsSync(full))process.loadEnvFile(full);}
+const rateLimit=require('./lib/rate-limit');
+const razorpay=require('./lib/razorpay');
+const payments=require('./lib/payments');
 const PORT = Number(process.env.PORT || 3000);
 const ROOT = __dirname;
 const DB_FILE = path.join(ROOT, 'data', 'db.json');
@@ -45,13 +49,91 @@ function mime(file){return ({'.html':'text/html; charset=utf-8','.css':'text/css
 function serveFile(res,file){if(!fs.existsSync(file)||!fs.statSync(file).isFile())return send(res,404,'Not found');res.writeHead(200,{'Content-Type':mime(file),'X-Content-Type-Options':'nosniff','Cache-Control':file.includes('/uploads/')?'public, max-age=86400':'no-cache'});fs.createReadStream(file).pipe(res);}
 function parseMultipart(buffer,contentType){const match=/boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType||'');if(!match)throw Error('Invalid upload form');const boundary=Buffer.from('--'+(match[1]||match[2]));let pos=0;while((pos=buffer.indexOf(boundary,pos))!==-1){pos+=boundary.length;if(buffer[pos]===45)break;if(buffer[pos]===13)pos+=2;const headerEnd=buffer.indexOf(Buffer.from('\r\n\r\n'),pos);if(headerEnd<0)break;const headers=buffer.slice(pos,headerEnd).toString();const dataStart=headerEnd+4;let end=buffer.indexOf(boundary,dataStart);if(end<0)break;let dataEnd=end;if(buffer[dataEnd-2]===13&&buffer[dataEnd-1]===10)dataEnd-=2;const disposition=/name="([^"]+)"(?:; filename="([^"]*)")?/i.exec(headers);const type=/content-type:\s*([^\r\n]+)/i.exec(headers);if(disposition&&disposition[1]==='image'&&disposition[2])return {filename:disposition[2],type:type?type[1].trim().toLowerCase():'',data:buffer.slice(dataStart,dataEnd)};pos=end;}return null;}
 function cleanName(name){return path.basename(name).replace(/[^a-zA-Z0-9._-]/g,'_');}
+const YEARS=['First year','Second year','Third year','Fourth year','Other'];
+function normPhone(value){return String(value||'').replace(/\D/g,'').slice(-10);}
+function findDuplicate(db,eventId,email,phone,exceptId){const e=String(email||'').toLowerCase(),ph=normPhone(phone);return db.registrations.find(r=>r.id!==exceptId&&r.eventId===eventId&&(String(r.email||'').toLowerCase()===e||(ph&&normPhone(r.phone)===ph)));}
+function clientIp(req){if(process.env.TRUST_PROXY!=='false'){const forwarded=String(req.headers['x-forwarded-for']||'').split(',')[0].trim();if(forwarded)return forwarded;}return req.socket.remoteAddress||'unknown';}
+function tooMany(res,limit){return send(res,429,{error:`Too many attempts. Please try again in ${Math.ceil(limit.retryAfter/60)} minute(s).`},{'Retry-After':String(limit.retryAfter)});}
+function publicBaseUrl(req){if(process.env.PUBLIC_BASE_URL)return process.env.PUBLIC_BASE_URL.replace(/\/+$/,'');const proto=String(req.headers['x-forwarded-proto']||'').split(',')[0].trim()||'http';return `${proto}://${req.headers['x-forwarded-host']||req.headers.host}`;}
+function redirect(res,location){res.writeHead(303,{Location:location,'Cache-Control':'no-store','Referrer-Policy':'no-referrer'});res.end();}
+// Validates a registration form against the event. Returns {error,status} or {db,event,record}.
+function buildRegistration(body){
+ const eventId=String(body.eventId||'');const answers=body.answers&&typeof body.answers==='object'?body.answers:{};
+ if(['name','email','phone','college','year'].some(key=>typeof answers[key]!=='string'))return {status:400,error:'Invalid form information.'};
+ const name=answers.name.trim(),email=answers.email.trim(),phone=answers.phone.trim(),college=answers.college.trim();
+ if(!eventId||!name||!email||!phone||!college||!YEARS.includes(answers.year))return {status:400,error:'Please complete all required fields, including college and year.'};
+ if(name.length>100||email.length>160||phone.length>30||college.length>160)return {status:400,error:'Some fields are too long.'};
+ if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return {status:400,error:'Enter a valid email address.'};
+ if(normPhone(phone).length<10)return {status:400,error:'Enter a valid 10-digit contact number.'};
+ const db=readDB();
+ if(defaultAdminActive(db))return {status:503,error:'Registration is unavailable until the organiser configures a strong admin password.'};
+ if(!db.settings.sheetWebhookUrl||!db.settings.sheetWebhookToken)return {status:503,error:'Registration is unavailable until the organiser connects Google Sheets.'};
+ if(deletingEvents.has(eventId))return {status:409,error:'This event is being removed. Please try again.'};
+ const event=db.events.find(x=>x.id===eventId);if(!event)return {status:404,error:'This event is no longer available.'};
+ const extraLines=String(event.formFields||'').split('\n').map(x=>x.trim()).filter(Boolean);
+ for(let i=0;i<extraLines.length;i++){const value=answers['custom_'+i];if(value!==undefined&&typeof value!=='string')return {status:400,error:'Invalid form answer.'};if(extraLines[i].endsWith('*')&&!String(value??'').trim())return {status:400,error:`Please complete: ${extraLines[i].replace(/\*$/,'').trim()}`};const select=extraLines[i].replace(/\*$/,'').trim().match(/^(.*?)\s*\[select:\s*(.*?)\]$/i);if(select&&value&&!select[2].split(',').map(x=>x.trim()).includes(value))return {status:400,error:'Invalid selection.'};}
+ if(findDuplicate(db,eventId,email,phone))return {status:409,error:'You have already registered for this event with this email or phone number.'};
+ const paid=event.paymentType==='Paid',amount=paid?Number(event.price):0;
+ if(paid&&(!Number.isInteger(amount)||amount<1||amount>100000))return {status:400,error:'The organiser has not set a valid fee for this event yet.'};
+ const record={id:crypto.randomUUID(),eventId,eventTitle:event.title,paymentType:paid?'Paid':'Free',amount,paymentStatus:paid?'Pending':'Not required',answers:Object.fromEntries(['name','email','phone','college','year',...extraLines.map((_,i)=>'custom_'+i)].filter(k=>Object.hasOwn(answers,k)).map(k=>[k,String(answers[k]??'').trim().slice(0,500)])),name,email,phone,college,createdAt:new Date().toISOString(),status:'New'};
+ return {db,event,record};
+}
+// Saves a registration to the website database and Google Sheets. Idempotent by registration ID.
+async function commitRegistration(record){
+ const db=readDB();const existing=db.registrations.find(r=>r.id===record.id);
+ if(existing)return {saved:true,sheetSynced:existing.sheetSynced!==false};
+ if(deletingEvents.has(record.eventId)||!db.events.some(e=>e.id===record.eventId))return {saved:false,reason:'This event was removed before the registration completed.'};
+ if(findDuplicate(db,record.eventId,record.email,record.phone,record.id))return {saved:false,reason:'You have already registered for this event with this email or phone number.'};
+ pendingRegistrations.add(record.id);db.registrations.push(record);writeDB(db);
+ let sheetSynced=false;
+ try{await syncSheet(db.settings,{action:'register',...record});sheetSynced=true;}catch(err){console.error('Google Sheets sync failed:',err.message);}finally{pendingRegistrations.delete(record.id);}
+ const latest=readDB(),saved=latest.registrations.find(r=>r.id===record.id);if(saved){saved.sheetSynced=sheetSynced;writeDB(latest);}
+ return {saved:true,sheetSynced};
+}
 
 const server=http.createServer(async(req,res)=>{
  try{
   const url=new URL(req.url,'http://localhost');const p=decodeURIComponent(url.pathname);
   if(req.method==='GET'&&p==='/api/site'){const db=readDB();const publicSettings={...db.settings};delete publicSettings.sheetWebhookUrl;delete publicSettings.sheetWebhookToken;const out={settings:publicSettings};collections.forEach(k=>out[k]=db[k]||[]);return send(res,200,out,{'Cache-Control':'no-store'});}
-  if(req.method==='POST'&&p==='/api/register'){const body=await jsonBody(req);const eventId=String(body.eventId||'');const answers=body.answers&&typeof body.answers==='object'?body.answers:{};if(['name','email','phone','college','year'].some(key=>typeof answers[key]!=='string'))return send(res,400,{error:'Invalid form information.'});const name=answers.name.trim(),email=answers.email.trim(),phone=answers.phone.trim();if(!eventId||!name||!email||!phone||!String(answers.college||'').trim()||!['First year','Second year','Third year','Fourth year','Other'].includes(answers.year))return send(res,400,{error:'Please complete all required fields, including college and year.'});if(name.length>100||email.length>160||phone.length>30)return send(res,400,{error:'Some fields are too long.'});if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))return send(res,400,{error:'Enter a valid email address.'});const db=readDB();if(defaultAdminActive(db))return send(res,503,{error:'Registration is unavailable until the organiser configures a strong admin password.'});if(!db.settings.sheetWebhookUrl||!db.settings.sheetWebhookToken)return send(res,503,{error:'Registration is unavailable until the organiser connects Google Sheets.'});if(deletingEvents.has(eventId))return send(res,409,{error:'This event is being removed. Please try again.'});const event=db.events.find(x=>x.id===eventId);if(!event)return send(res,404,{error:'This event is no longer available.'});const extraLines=String(event.formFields||'').split('\n').map(x=>x.trim()).filter(Boolean);for(let i=0;i<extraLines.length;i++){const value=answers['custom_'+i];if(value!==undefined&&typeof value!=='string')return send(res,400,{error:'Invalid form answer.'});if(extraLines[i].endsWith('*')&&!String(value??'').trim())return send(res,400,{error:`Please complete: ${extraLines[i].replace(/\*$/,'').trim()}`});const select=extraLines[i].replace(/\*$/,'').trim().match(/^(.*?)\s*\[select:\s*(.*?)\]$/i);if(select&&value&&!select[2].split(',').map(x=>x.trim()).includes(value))return send(res,400,{error:'Invalid selection.'});}const paid=event.paymentType==='Paid';if(paid&&(!Number(event.price)||Number(event.price)<1||!/^https:\/\//i.test(String(event.paymentUrl||''))))return send(res,400,{error:'The organiser has not configured a valid payment link for this event yet.'});const record={id:crypto.randomUUID(),eventId,eventTitle:event.title,paymentType:paid?'Paid':'Free',amount:paid?Number(event.price):0,paymentStatus:paid?'Pending':'Not required',answers:Object.fromEntries(['name','email','phone','college','year',...extraLines.map((_,i)=>'custom_'+i)].filter(k=>Object.hasOwn(answers,k)).map(k=>[k,String(answers[k]??'').slice(0,500)])),name,email,phone,college:String(answers.college||'').slice(0,160),createdAt:new Date().toISOString(),status:'New'};pendingRegistrations.add(record.id);db.registrations.push(record);writeDB(db);let sheetSynced=false;try{await syncSheet(db.settings,{action:'register',...record});sheetSynced=true;}catch(err){console.error('Google Sheets sync failed:',err.message);}finally{pendingRegistrations.delete(record.id);}const latest=readDB(),saved=latest.registrations.find(r=>r.id===record.id);if(saved){saved.sheetSynced=sheetSynced;writeDB(latest);}return send(res,200,{message:db.settings.registrationMessage||'Your event registration has been received.',paymentUrl:paid?event.paymentUrl:'',sheetSynced});}
-  if(req.method==='POST'&&p==='/api/admin/login'){const body=await jsonBody(req);const email=String(body.email||'').toLowerCase().trim();const db=readDB();if(defaultAdminActive(db))return send(res,503,{error:'Admin setup required: configure a strong ADMIN_PASSWORD before signing in.'});const user=db.users.find(u=>u.email===email);if(!user||!verifyPassword(body.password||'',user.passwordHash))return send(res,401,{error:'Invalid email or password.'});const sid=crypto.randomBytes(32).toString('hex');sessions.set(sid,{id:user.id,email:user.email,createdAt:Date.now()});return send(res,200,{email:user.email},{'Set-Cookie':`sid=${sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800`});}
+  if(req.method==='POST'&&p==='/api/register'){
+   const ipLimit=await rateLimit.hit('register-ip',clientIp(req),10,600);if(!ipLimit.allowed)return tooMany(res,ipLimit);
+   let body=await jsonBody(req);if(!body||typeof body!=='object')body={};
+   const emailKey=String(body.answers?.email||'').trim().toLowerCase();
+   if(emailKey){const emailLimit=await rateLimit.hit('register-email',`${body.eventId}:${emailKey}`,5,600);if(!emailLimit.allowed)return tooMany(res,emailLimit);}
+   const built=buildRegistration(body);if(built.error)return send(res,built.status,{error:built.error});
+   const {db,record}=built;
+   if(record.paymentType==='Paid'){
+    if(!payments.configured())return send(res,503,{error:'Online payment is not set up yet. Please contact the event team.'});
+    try{
+     const checkout=await payments.startCheckout({record,callbackUrl:`${publicBaseUrl(req)}/payment/callback`});
+     if(checkout.error)return send(res,checkout.status,{error:checkout.error});
+     return send(res,200,{paymentUrl:checkout.paymentUrl,message:'Redirecting to secure Razorpay payment…'});
+    }catch(err){console.error('[payments] Checkout failed:',err.message);return send(res,502,{error:'Could not start the payment. Please try again.'});}
+   }
+   const outcome=await commitRegistration(record);if(!outcome.saved)return send(res,409,{error:outcome.reason});
+   return send(res,200,{message:db.settings.registrationMessage||'Your event registration has been received.',sheetSynced:outcome.sheetSynced});
+  }
+  if(req.method==='GET'&&p==='/payment/callback'){
+   const limit=await rateLimit.hit('payment-callback',clientIp(req),30,600);if(!limit.allowed)return send(res,429,'Too many requests. Please try again later.');
+   const q=url.searchParams,linkId=q.get('razorpay_payment_link_id')||'';
+   const valid=razorpay.verifyLinkSignature({linkId,referenceId:q.get('razorpay_payment_link_reference_id'),status:q.get('razorpay_payment_link_status'),paymentId:q.get('razorpay_payment_id'),signature:q.get('razorpay_signature')});
+   if(!valid||!payments.configured())return redirect(res,'/events?payment=failed');
+   try{
+    const result=await payments.confirmPayment({linkId,source:'callback'},commitRegistration);
+    const state=result.state==='unknown'?'failed':result.state;
+    return redirect(res,result.eventId?`/register/${encodeURIComponent(result.eventId)}?payment=${state}`:`/events?payment=${state}`);
+   }catch(err){console.error('[payments] Callback confirmation failed:',err.message);return redirect(res,'/events?payment=pending');}
+  }
+  if(req.method==='POST'&&p==='/api/payments/webhook'){
+   const raw=await readBody(req,1024*1024);
+   if(!razorpay.verifyWebhookSignature(raw,req.headers['x-razorpay-signature']))return send(res,400,{error:'Invalid signature.'});
+   let payload;try{payload=JSON.parse(raw.toString('utf8'));}catch{return send(res,400,{error:'Invalid JSON.'});}
+   const linkId=payload?.payload?.payment_link?.entity?.id;
+   if(payload?.event!=='payment_link.paid'||!linkId)return send(res,200,{ok:true,ignored:true});
+   try{const result=await payments.confirmPayment({linkId,source:'webhook'},commitRegistration);return send(res,result.state==='pending'?503:200,{ok:true,state:result.state});}
+   catch(err){console.error('[payments] Webhook processing failed:',err.message);return send(res,500,{error:'Processing failed.'});}
+  }
+  if(req.method==='POST'&&p==='/api/admin/login'){const ipLimit=await rateLimit.hit('admin-login-ip',clientIp(req),10,900);if(!ipLimit.allowed)return tooMany(res,ipLimit);const body=await jsonBody(req)||{};const email=String(body.email||'').toLowerCase().trim();const emailLimit=await rateLimit.hit('admin-login-email',email||'(blank)',5,900);if(!emailLimit.allowed)return tooMany(res,emailLimit);const db=readDB();if(defaultAdminActive(db))return send(res,503,{error:'Admin setup required: configure a strong ADMIN_PASSWORD before signing in.'});const user=db.users.find(u=>u.email===email);if(!user||!verifyPassword(body.password||'',user.passwordHash))return send(res,401,{error:'Invalid email or password.'});await rateLimit.reset('admin-login-email',email);const sid=crypto.randomBytes(32).toString('hex');sessions.set(sid,{id:user.id,email:user.email,createdAt:Date.now()});return send(res,200,{email:user.email},{'Set-Cookie':`sid=${sid}; HttpOnly; SameSite=Lax; Path=/; Max-Age=28800`});}
   if(p.startsWith('/api/admin/')){const session=auth(req,res);if(!session)return;if(req.method==='POST'&&p==='/api/admin/logout'){sessions.delete(parseCookies(req).sid);return send(res,200,{ok:true},{'Set-Cookie':'sid=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0'});}
    if(req.method==='GET'&&p==='/api/admin/me')return send(res,200,{email:session.email});
    if(req.method==='GET'&&p==='/api/admin/data'){const db=readDB();const out={settings:db.settings,registrations:db.registrations,users:db.users.map(u=>({email:u.email}))};collections.forEach(k=>out[k]=db[k]||[]);return send(res,200,out);}
@@ -62,7 +144,7 @@ const server=http.createServer(async(req,res)=>{
    const reg=p.match(/^\/api\/admin\/registration\/([^/]+)$/);if(reg&&req.method==='PUT'){const body=await jsonBody(req),db=readDB(),item=db.registrations.find(x=>x.id===reg[1]);if(!item)return send(res,404,{error:'Registration not found.'});item.status=String(body.status||'New').slice(0,30);writeDB(db);return send(res,200,item);}
    if(reg&&req.method==='DELETE'){let db=readDB();if(defaultAdminActive(db))return send(res,403,{error:'Change the default admin password in Security before deleting registrations.'});const item=db.registrations.find(x=>x.id===reg[1]);if(!item)return send(res,404,{error:'Registration not found.'});if(deletingEvents.has(item.eventId)||pendingRegistrations.has(item.id))return send(res,409,{error:'Sync is in progress. Please try again.'});deletingEvents.add(item.eventId);try{await syncSheet(db.settings,{action:'deleteRegistration',eventId:item.eventId,eventTitle:item.eventTitle,id:item.id});db=readDB();db.registrations=db.registrations.filter(x=>x.id!==item.id);writeDB(db);return send(res,200,{ok:true});}catch(err){return send(res,502,{error:'Google Sheets could not confirm deletion. No local data was deleted.'});}finally{deletingEvents.delete(item.eventId);}}
    if(req.method==='POST'&&p==='/api/admin/upload'){const buffer=await readBody(req,6*1024*1024);const part=parseMultipart(buffer,req.headers['content-type']);if(!part)return send(res,400,{error:'Choose an image file.'});const allowed={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp','image/gif':'.gif'};const ext=allowed[part.type];if(!ext)return send(res,400,{error:'Only JPG, PNG, WEBP and GIF images are allowed.'});if(part.data.length>5*1024*1024)return send(res,400,{error:'Image must be under 5 MB.'});const filename=Date.now()+'-'+crypto.randomBytes(5).toString('hex')+ext;fs.writeFileSync(path.join(UPLOAD_DIR,filename),part.data);return send(res,200,{url:'/uploads/'+filename});}
-   if(req.method==='POST'&&p==='/api/admin/password'){const body=await jsonBody(req),db=readDB(),user=db.users.find(u=>u.id===session.id);if(!body.newPassword||String(body.newPassword).length<10)return send(res,400,{error:'Use at least 10 characters for the new password.'});if(!user||!verifyPassword(body.currentPassword||'',user.passwordHash))return send(res,401,{error:'Current password is incorrect.'});user.passwordHash=hashPassword(body.newPassword);writeDB(db);return send(res,200,{ok:true});}
+   if(req.method==='POST'&&p==='/api/admin/password'){const pwLimit=await rateLimit.hit('admin-password',session.id,5,900);if(!pwLimit.allowed)return tooMany(res,pwLimit);const body=await jsonBody(req),db=readDB(),user=db.users.find(u=>u.id===session.id);if(!body.newPassword||String(body.newPassword).length<10)return send(res,400,{error:'Use at least 10 characters for the new password.'});if(!user||!verifyPassword(body.currentPassword||'',user.passwordHash))return send(res,401,{error:'Current password is incorrect.'});user.passwordHash=hashPassword(body.newPassword);writeDB(db);return send(res,200,{ok:true});}
    return send(res,404,{error:'Admin endpoint not found.'});
   }
   if(req.method==='GET'&&p.startsWith('/uploads/'))return serveFile(res,path.join(UPLOAD_DIR,path.basename(p)));
